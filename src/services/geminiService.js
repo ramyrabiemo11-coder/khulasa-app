@@ -93,36 +93,157 @@ function guessMimeType(fileName = '') {
   return 'application/octet-stream';
 }
 
-async function callGeminiJson({ apiKey, model, parts, systemInstruction, maxOutputTokens = 32768 }) {
-  const res = await fetch(
-    `${API_BASE}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          temperature: 0.15,
-          responseMimeType: 'application/json',
-          maxOutputTokens
-        }
-      })
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+
+export const GEMINI_MODEL_OPTIONS = [
+  {
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash (موصى به — سريع ومتوازن ويدعم PDF/صوت/فيديو)'
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen (جيل أحدث — سريع وعالي الدقة)'
+  },
+  {
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon (أقصى دقة للاستدلال والمحاضرات الطويلة)'
+  },
+  {
+    id: 'gemini-helium',
+    label: 'Gemini Helium (سريع وخفيف للملفات الكبيرة)'
+  }
+];
+
+const LEGACY_MODEL_MAP = {
+  'gemini-2.5-flash': 'gemini-3.8-flash',
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.0-flash': 'gemini-3.8-flash',
+  'gemini-2.0-flash-exp': 'gemini-3.8-flash',
+  'gemini-1.5-flash': 'gemini-3.8-flash',
+  'gemini-1.5-pro': 'gemini-3.8-flash'
+};
+
+export function normalizeModelName(rawModel) {
+  const cleaned = String(rawModel || '').replace(/^models\//, '').trim();
+  if (!cleaned) return DEFAULT_GEMINI_MODEL;
+  return LEGACY_MODEL_MAP[cleaned] || cleaned;
+}
+
+function parseGeminiErrorMessage(errText, status) {
+  try {
+    const parsed = JSON.parse(errText);
+    const msg = parsed?.error?.message;
+    if (msg) {
+      return `خطأ من Gemini API (${status}): ${msg}`;
     }
-  );
+  } catch {
+    // Plain text error body
+  }
+  const compact = String(errText || '').replace(/\s+/g, ' ').trim();
+  return `خطأ من Gemini API (${status}): ${compact.slice(0, 220)}`;
+}
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`خطأ من Gemini API (${res.status}): ${errText.slice(0, 240)}`);
+function extractSuggestedModel(errText) {
+  const match = String(errText || '').match(/models\/(gemini-[a-zA-Z0-9._-]+)/);
+  return match ? match[1] : null;
+}
+
+async function discoverFallbackModels(apiKey) {
+  try {
+    const res = await fetch(`${API_BASE}/v1beta/models?key=${encodeURIComponent(apiKey)}`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const list = (data?.models || [])
+      .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((id) => /^gemini-/i.test(id) && !/(tts|image|live|embedding|transcribe|audio|music)/i.test(id));
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function callGeminiJson({
+  apiKey,
+  model,
+  parts,
+  systemInstruction,
+  maxOutputTokens = 32768,
+  onModelResolved
+}) {
+  const primary = normalizeModelName(model);
+  const tried = new Set();
+  const queue = [primary];
+  let lastError = null;
+
+  while (queue.length > 0) {
+    const currentModel = queue.shift();
+    if (!currentModel || tried.has(currentModel)) continue;
+    tried.add(currentModel);
+
+    const res = await fetch(
+      `${API_BASE}/v1beta/models/${encodeURIComponent(currentModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature: 0.15,
+            responseMimeType: 'application/json',
+            maxOutputTokens
+          }
+        })
+      }
+    );
+
+    if (!res.ok) {
+      const errText = await res.text();
+      lastError = new Error(parseGeminiErrorMessage(errText, res.status));
+
+      const isModelUnavailable =
+        res.status === 404 || /no longer available|not found|not supported/i.test(errText);
+
+      if (isModelUnavailable && tried.size < 4) {
+        const suggested = extractSuggestedModel(errText);
+        if (suggested && !tried.has(suggested)) {
+          queue.unshift(suggested);
+        }
+        for (const candidate of ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-helium']) {
+          if (!tried.has(candidate) && !queue.includes(candidate)) {
+            queue.push(candidate);
+          }
+        }
+        if (queue.length === 0) {
+          const discovered = await discoverFallbackModels(apiKey);
+          for (const d of discovered) {
+            if (!tried.has(d) && !queue.includes(d)) {
+              queue.push(d);
+            }
+          }
+        }
+        continue;
+      }
+
+      throw lastError;
+    }
+
+    // Persist working fallback model automatically
+    if (currentModel !== model) {
+      onModelResolved?.(currentModel);
+    }
+
+    const data = await res.json();
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) {
+      throw new Error('لم يرجع النموذج محتوى JSON صالح. حاول مرة أخرى أو جرّب نموذجاً آخر.');
+    }
+
+    return safeParseModelJson(text);
   }
 
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) {
-    throw new Error('لم يرجع النموذج محتوى JSON صالح. حاول مرة أخرى أو جرّب نموذجاً آخر.');
-  }
-
-  return safeParseModelJson(text);
+  throw lastError || new Error('تعذر العثور على نموذج Gemini متاح لهذا المفتاح.');
 }
 
 function safeParseModelJson(raw) {
@@ -142,7 +263,13 @@ function safeParseModelJson(raw) {
 /**
  * Step A (Optional): Analyze a user-uploaded Reference Video to capture its visual explanation style.
  */
-export async function analyzeReferenceVideoStyle({ file, apiKey, model = 'gemini-2.5-flash', onProgress }) {
+export async function analyzeReferenceVideoStyle({
+  file,
+  apiKey,
+  model = DEFAULT_GEMINI_MODEL,
+  onProgress,
+  onModelResolved
+}) {
   const uploaded = await uploadFileToGemini(file, apiKey, onProgress);
   onProgress?.('جارٍ تحليل الأسلوب البصري للفيديو المرجعي...');
 
@@ -172,7 +299,8 @@ export async function analyzeReferenceVideoStyle({ file, apiKey, model = 'gemini
       { text: prompt }
     ],
     systemInstruction,
-    maxOutputTokens: 4096
+    maxOutputTokens: 4096,
+    onModelResolved
   });
 
   return result;
@@ -184,10 +312,16 @@ export async function analyzeReferenceVideoStyle({ file, apiKey, model = 'gemini
 export async function processStudyFileWithGemini({
   file,
   apiKey,
-  model = 'gemini-2.5-flash',
+  model = DEFAULT_GEMINI_MODEL,
   referenceProfile,
-  onStep
+  onStep,
+  onModelResolved
 }) {
+  let activeModel = normalizeModelName(model);
+  const handleModelResolved = (resolved) => {
+    activeModel = resolved;
+    onModelResolved?.(resolved);
+  };
   onStep?.(0, 'جارٍ رفع الملف المرفوع إلى محرك Gemini متعدد الوسائط...');
   const uploaded = await uploadFileToGemini(file, apiKey, (msg) => onStep?.(0, msg));
 
@@ -282,13 +416,14 @@ export async function processStudyFileWithGemini({
 
   const stage1 = await callGeminiJson({
     apiKey,
-    model,
+    model: activeModel,
     parts: [
       { file_data: { mime_type: uploaded.mimeType, file_uri: uploaded.uri } },
       { text: stage1Prompt }
     ],
     systemInstruction: strictSystem,
-    maxOutputTokens: 32768
+    maxOutputTokens: 32768,
+    onModelResolved: handleModelResolved
   });
 
   // Stage 2: Dedicated Final Exam — EXACTLY 30 MCQs + 10 Short Notes (High-Yield)
@@ -336,13 +471,14 @@ export async function processStudyFileWithGemini({
 
   const stage2 = await callGeminiJson({
     apiKey,
-    model,
+    model: activeModel,
     parts: [
       { file_data: { mime_type: uploaded.mimeType, file_uri: uploaded.uri } },
       { text: stage2Prompt }
     ],
     systemInstruction: strictSystem,
-    maxOutputTokens: 32768
+    maxOutputTokens: 32768,
+    onModelResolved: handleModelResolved
   });
 
   onStep?.(3, 'جارٍ تدقيق التغطية الكاملة وحفظ الملزمة في مكتبتك...');

@@ -4,12 +4,15 @@ import {
   ClipboardCheck,
   HelpCircle,
   Home,
-  Settings
+  Settings,
+  X
 } from 'lucide-react';
 import { DEMO_DECK } from './data/demoDeck';
 import { DEFAULT_REFERENCE_PROFILE } from './data/stylePresets';
 import {
   analyzeReferenceVideoStyle,
+  DEFAULT_GEMINI_MODEL,
+  normalizeModelName,
   processStudyFileWithGemini
 } from './services/geminiService';
 import { safeLoadJson, safeSaveJson } from './utils/mediaUtils';
@@ -55,9 +58,14 @@ export default function App() {
   const [activeSceneId, setActiveSceneId] = useState(DEMO_DECK.scenes[0]?.id || 's1');
 
   const [apiKey, setApiKey] = useState(() => localStorage.getItem(STORAGE_KEYS.apiKey) || '');
-  const [model, setModel] = useState(
-    () => localStorage.getItem(STORAGE_KEYS.model) || 'gemini-2.5-flash'
-  );
+  const [model, setModel] = useState(() => {
+    const saved = localStorage.getItem(STORAGE_KEYS.model);
+    const normalized = normalizeModelName(saved || DEFAULT_GEMINI_MODEL);
+    if (saved && saved !== normalized) {
+      localStorage.setItem(STORAGE_KEYS.model, normalized);
+    }
+    return normalized;
+  });
   const [referenceProfile, setReferenceProfile] = useState(() => ({
     ...DEFAULT_REFERENCE_PROFILE,
     ...safeLoadJson(STORAGE_KEYS.refProfile, {})
@@ -99,7 +107,8 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3600);
+    const ms = toast.tone === 'danger' ? 9000 : 3800;
+    const t = setTimeout(() => setToast(null), ms);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -145,7 +154,8 @@ export default function App() {
       file,
       apiKey,
       model,
-      onProgress: (msg) => notify(msg)
+      onProgress: (msg) => notify(msg),
+      onModelResolved: handleSaveModel
     });
   };
 
@@ -157,7 +167,8 @@ export default function App() {
         apiKey,
         model,
         referenceProfile,
-        onStep: (step, message) => setProcessingState({ running: true, step, message })
+        onStep: (step, message) => setProcessingState({ running: true, step, message }),
+        onModelResolved: handleSaveModel
       });
       setDecks((prev) => [newDeck, ...prev]);
       setActiveDeckId(newDeck.id);
@@ -335,8 +346,8 @@ export default function App() {
       {toast && (
         <div
           className="toast"
-          role="status"
-          aria-live="polite"
+          role={toast.tone === 'danger' ? 'alert' : 'status'}
+          aria-live={toast.tone === 'danger' ? 'assertive' : 'polite'}
           style={
             toast.tone === 'danger'
               ? { background: 'var(--danger)' }
@@ -345,7 +356,14 @@ export default function App() {
                 : undefined
           }
         >
-          <span>{toast.message}</span>
+          <span style={{ flex: 1 }}>{toast.message}</span>
+          <button
+            className="toast-close"
+            onClick={() => setToast(null)}
+            aria-label="إغلاق التنبيه"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
     </div>

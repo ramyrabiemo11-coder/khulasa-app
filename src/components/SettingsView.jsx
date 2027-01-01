@@ -11,6 +11,7 @@ import {
   Trash2
 } from 'lucide-react';
 import { STYLE_PRESETS } from '../data/stylePresets';
+import { GEMINI_MODEL_OPTIONS } from '../services/geminiService';
 import {
   detectFileKind,
   downloadJson,
@@ -140,8 +141,14 @@ export default function SettingsView({
               onNotify(`تم اختيار النموذج: ${e.target.value}`);
             }}
           >
-            <option value="gemini-2.5-flash">Gemini 2.5 Flash (سريع ومتوازن — موصى به)</option>
-            <option value="gemini-2.5-pro">Gemini 2.5 Pro (أقصى دقة للمحاضرات الطبية الطويلة)</option>
+            {GEMINI_MODEL_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+            {!GEMINI_MODEL_OPTIONS.some((o) => o.id === model) && (
+              <option value={model}>{model}</option>
+            )}
           </select>
         </div>
 
