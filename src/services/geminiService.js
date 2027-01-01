@@ -169,53 +169,92 @@ async function callGeminiJson({
   parts,
   systemInstruction,
   maxOutputTokens = 32768,
-  onModelResolved
+  onModelResolved,
+  onStatus
 }) {
   const primary = normalizeModelName(model);
   const tried = new Set();
   const queue = [primary];
+  const fallbackPool = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-helium', 'gemini-4-carbon'];
+  let discoveredLoaded = false;
   let lastError = null;
+  let hadOverload = false;
 
-  while (queue.length > 0) {
+  while (queue.length > 0 && tried.size < 6) {
     const currentModel = queue.shift();
     if (!currentModel || tried.has(currentModel)) continue;
     tried.add(currentModel);
 
-    const res = await fetch(
-      `${API_BASE}/v1beta/models/${encodeURIComponent(currentModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            temperature: 0.15,
-            responseMimeType: 'application/json',
-            maxOutputTokens
+    // Retry once on the same model for transient 503/429 spikes before switching
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let res;
+      try {
+        res = await fetch(
+          `${API_BASE}/v1beta/models/${encodeURIComponent(currentModel)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              system_instruction: { parts: [{ text: systemInstruction }] },
+              contents: [{ role: 'user', parts }],
+              generationConfig: {
+                temperature: 0.15,
+                responseMimeType: 'application/json',
+                maxOutputTokens
+              }
+            })
           }
-        })
+        );
+      } catch (networkErr) {
+        lastError = new Error('تعذر الاتصال بخادم Gemini. تأكد من الإنترنت وحاول مرة أخرى.');
+        if (attempt === 0) {
+          onStatus?.('انقطع الاتصال لحظياً، جارٍ إعادة المحاولة...');
+          await sleep(1800);
+          continue;
+        }
+        break;
       }
-    );
 
-    if (!res.ok) {
+      if (res.ok) {
+        if (currentModel !== model) {
+          onModelResolved?.(currentModel);
+        }
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!text) {
+          throw new Error('لم يرجع النموذج محتوى JSON صالح. حاول مرة أخرى أو جرّب نموذجاً آخر.');
+        }
+        return safeParseModelJson(text);
+      }
+
       const errText = await res.text();
       lastError = new Error(parseGeminiErrorMessage(errText, res.status));
+
+      const isOverloaded =
+        res.status === 503 ||
+        res.status === 429 ||
+        res.status === 500 ||
+        res.status === 504 ||
+        /high demand|overloaded|unavailable|resource exhausted|try again/i.test(errText);
 
       const isModelUnavailable =
         res.status === 404 || /no longer available|not found|not supported/i.test(errText);
 
-      if (isModelUnavailable && tried.size < 4) {
-        const suggested = extractSuggestedModel(errText);
-        if (suggested && !tried.has(suggested)) {
-          queue.unshift(suggested);
+      if (isOverloaded) {
+        hadOverload = true;
+        if (attempt === 0) {
+          onStatus?.(`النموذج (${currentModel}) عليه ضغط مؤقت الآن، جارٍ إعادة المحاولة...`);
+          await sleep(2200);
+          continue;
         }
-        for (const candidate of ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-helium']) {
+        // Enqueue alternate active models when current one stays overloaded
+        for (const candidate of fallbackPool) {
           if (!tried.has(candidate) && !queue.includes(candidate)) {
             queue.push(candidate);
           }
         }
-        if (queue.length === 0) {
+        if (queue.length === 0 && !discoveredLoaded) {
+          discoveredLoaded = true;
           const discovered = await discoverFallbackModels(apiKey);
           for (const d of discovered) {
             if (!tried.has(d) && !queue.includes(d)) {
@@ -223,26 +262,47 @@ async function callGeminiJson({
             }
           }
         }
-        continue;
+        if (queue.length > 0) {
+          onStatus?.(`ضغط مؤقت على ${currentModel} — جارٍ التبديل تلقائياً إلى ${queue[0]}...`);
+        }
+        break;
       }
 
+      if (isModelUnavailable) {
+        const suggested = extractSuggestedModel(errText);
+        if (suggested && !tried.has(suggested)) {
+          queue.unshift(suggested);
+        }
+        for (const candidate of fallbackPool) {
+          if (!tried.has(candidate) && !queue.includes(candidate)) {
+            queue.push(candidate);
+          }
+        }
+        if (queue.length === 0 && !discoveredLoaded) {
+          discoveredLoaded = true;
+          const discovered = await discoverFallbackModels(apiKey);
+          for (const d of discovered) {
+            if (!tried.has(d) && !queue.includes(d)) {
+              queue.push(d);
+            }
+          }
+        }
+        if (queue.length > 0) {
+          onStatus?.(`جارٍ التبديل إلى نموذج متاح (${queue[0]})...`);
+        }
+        break;
+      }
+
+      // Non-retryable error (e.g. 400/401/403 bad key)
       throw lastError;
     }
-
-    // Persist working fallback model automatically
-    if (currentModel !== model) {
-      onModelResolved?.(currentModel);
-    }
-
-    const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) {
-      throw new Error('لم يرجع النموذج محتوى JSON صالح. حاول مرة أخرى أو جرّب نموذجاً آخر.');
-    }
-
-    return safeParseModelJson(text);
   }
 
+  if (hadOverload) {
+    throw new Error(
+      'خوادم Gemini تشهد ضغطاً مؤقتاً حالياً (503/429) على النماذج التي تم تجربتها. جرّب الضغط مرة أخرى بعد دقيقة أو بدّل النموذج من الإعدادات.'
+    );
+  }
   throw lastError || new Error('تعذر العثور على نموذج Gemini متاح لهذا المفتاح.');
 }
 
@@ -300,7 +360,8 @@ export async function analyzeReferenceVideoStyle({
     ],
     systemInstruction,
     maxOutputTokens: 4096,
-    onModelResolved
+    onModelResolved,
+    onStatus: onProgress
   });
 
   return result;
@@ -423,7 +484,8 @@ export async function processStudyFileWithGemini({
     ],
     systemInstruction: strictSystem,
     maxOutputTokens: 32768,
-    onModelResolved: handleModelResolved
+    onModelResolved: handleModelResolved,
+    onStatus: (msg) => onStep?.(1, msg)
   });
 
   // Stage 2: Dedicated Final Exam — EXACTLY 30 MCQs + 10 Short Notes (High-Yield)
@@ -478,7 +540,8 @@ export async function processStudyFileWithGemini({
     ],
     systemInstruction: strictSystem,
     maxOutputTokens: 32768,
-    onModelResolved: handleModelResolved
+    onModelResolved: handleModelResolved,
+    onStatus: (msg) => onStep?.(2, msg)
   });
 
   onStep?.(3, 'جارٍ تدقيق التغطية الكاملة وحفظ الملزمة في مكتبتك...');

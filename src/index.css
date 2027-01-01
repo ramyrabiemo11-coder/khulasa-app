@@ -1551,8 +1551,9 @@ select:focus-visible {
 .toast {
   position: fixed;
   bottom: calc(var(--bottom-nav-height) + env(safe-area-inset-bottom) + 14px);
-  left: 50%;
-  transform: translateX(-50%);
+  left: 12px;
+  right: 12px;
+  margin-inline: auto;
   z-index: 90;
   background: var(--ink-primary);
   color: #fff;
@@ -1560,15 +1561,14 @@ select:focus-visible {
   border-radius: var(--radius-md);
   font-size: 0.84rem;
   font-weight: 500;
-  line-height: 1.5;
+  line-height: 1.55;
   box-shadow: var(--shadow-lg);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  width: fit-content;
-  min-width: min(260px, calc(100vw - 24px));
-  max-width: min(460px, calc(100vw - 24px));
+  width: auto;
+  max-width: 460px;
   max-height: 40vh;
   overflow-y: auto;
   word-break: break-word;
